@@ -1,80 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
-using System.Windows.Forms;
 
 namespace DjiMicButton
 {
-    /// Shows how many presses have been counted and what that will do. It never takes focus, so the text box keeps the cursor, and clicks pass through it.
-    internal sealed class MenuOverlay : Form
-    {
-        private int lit = -2;
-        private readonly Font big = new Font(SystemFonts.MessageBoxFont.FontFamily, 13, FontStyle.Bold);
-        private readonly Font small = new Font(SystemFonts.MessageBoxFont.FontFamily, 9);
-        private float scale = 1;
-
-        public MenuOverlay()
-        {
-            FormBorderStyle = FormBorderStyle.None;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.Manual;
-            BackColor = Color.FromArgb(32, 32, 32);
-            Text = "DJI Mic Button menu";
-            DoubleBuffered = true;
-            using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
-            Size = new Size((int)(600 * scale), (int)(96 * scale));
-        }
-
-        protected override bool ShowWithoutActivation { get { return true; } }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                var p = base.CreateParams;
-                p.ExStyle |= 0x08000000 | 0x80 | 0x20 | 0x8; // NOACTIVATE, TOOLWINDOW, TRANSPARENT, TOPMOST
-                return p;
-            }
-        }
-
-        /// Near the top of the screen in use; voice typing shows its own bar near the bottom.
-        public void Place(IntPtr window)
-        {
-            var area = Screen.FromHandle(window).WorkingArea;
-            Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + area.Height / 8);
-        }
-
-        public void Light(int item)
-        {
-            if (item != lit) { lit = item; Invalidate(); }
-            if (!Visible) Show();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            int pad = (int)(10 * scale), cell = (Width - pad * 2) / Flow.Items.Length, top = (int)(54 * scale);
-            using (var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            {
-                for (int i = 0; i < Flow.Items.Length; i++)
-                {
-                    var box = new Rectangle(pad + i * cell + 3, pad, cell - 6, top - pad);
-                    if (i == lit) e.Graphics.FillRectangle(Brushes.DarkOrange, box);
-                    e.Graphics.DrawString((i + 1) + "  " + Flow.Items[i], big, i == lit ? Brushes.Black : Brushes.Gray, box, center);
-                }
-                e.Graphics.DrawString("Press again within a second to move right, or wait to use what is lit.", small,
-                    Brushes.LightGray, new Rectangle(0, top, Width, Height - top), center);
-            }
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) { big.Dispose(); small.Dispose(); }
-            base.Dispose(disposing);
-        }
-    }
-
     /// Notices when a dictation app stops recording by itself. It asks Windows which recording
     /// sessions are active; it never opens a microphone. If nothing useful is reported it stays silent.
     internal sealed class MicWatch

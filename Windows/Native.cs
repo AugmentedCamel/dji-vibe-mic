@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Runtime.InteropServices;
 
 namespace DjiMicButton
@@ -218,6 +219,64 @@ namespace DjiMicButton
         private static bool Send(List<INPUT> inputs)
         {
             return SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT))) == inputs.Count;
+        }
+
+        // ---- windows ----
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct BLENDFUNCTION { public byte op, flags, alpha, format; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PAIR { public int x, y; public PAIR(int a, int b) { x = a; y = b; } }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UpdateLayeredWindow(IntPtr window, IntPtr screen, ref PAIR to, ref PAIR size, IntPtr source, ref PAIR from,
+            uint key, ref BLENDFUNCTION blend, uint flags);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr item);
+        [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        /// Draws a picture with soft, see-through edges as the whole window.
+        public static bool SetLayer(IntPtr window, Bitmap picture, Point at)
+        {
+            IntPtr screen = GetDC(IntPtr.Zero), memory = CreateCompatibleDC(screen), bitmap = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                bitmap = picture.GetHbitmap(Color.FromArgb(0));
+                old = SelectObject(memory, bitmap);
+                PAIR to = new PAIR(at.X, at.Y), size = new PAIR(picture.Width, picture.Height), from = new PAIR(0, 0);
+                var blend = new BLENDFUNCTION { alpha = 255, format = 1 };
+                return UpdateLayeredWindow(window, screen, ref to, ref size, memory, ref from, 0, ref blend, 2);
+            }
+            finally
+            {
+                if (bitmap != IntPtr.Zero) { SelectObject(memory, old); DeleteObject(bitmap); }
+                DeleteDC(memory);
+                ReleaseDC(IntPtr.Zero, screen);
+            }
+        }
+
+        /// Above other topmost windows, without activating or moving it.
+        public static void RaiseWithoutFocus(IntPtr window) { SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10); }
+
+        /// Windows versions that don't know these settings ignore them.
+        public static void MatchTitleBar(IntPtr window, bool dark, Color back)
+        {
+            SetAttribute(window, 20, dark ? 1 : 0);
+            SetAttribute(window, 35, ColorTranslator.ToWin32(back));
+        }
+
+        public static void RoundCorners(IntPtr window) { SetAttribute(window, 33, 2); }
+
+        private static void SetAttribute(IntPtr window, int attribute, int value)
+        {
+            try { DwmSetWindowAttribute(window, attribute, ref value, 4); }
+            catch (Exception) { }
         }
 
         public static bool ModifierHeld()

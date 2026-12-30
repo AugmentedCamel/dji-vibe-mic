@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("DJI Mic Button")]
 [assembly: AssemblyProduct("DJI Mic Button")]
-[assembly: AssemblyVersion("0.5.0.0")]
+[assembly: AssemblyVersion("0.6.0.0")]
 
 namespace DjiMicButton
 {
@@ -27,6 +27,7 @@ namespace DjiMicButton
                 Native.SetProcessDPIAware();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                using (var g = Graphics.FromHwnd(IntPtr.Zero)) Theme.Scale = g.DpiX / 96f;
                 if (!first && !Replace(mutex)) return;
                 using (var form = new MainForm(Array.IndexOf(args, "--tray") >= 0))
                     Application.Run(form);
@@ -45,12 +46,12 @@ namespace DjiMicButton
                             try { other.Kill(); } catch (Exception) { }
             try { if (mutex.WaitOne(5000)) return true; }
             catch (AbandonedMutexException) { return true; }
-            MessageBox.Show("The other copy did not close. Right-click the orange dot in the system tray, choose Quit, then try again.", "DJI Mic Button");
+            MessageBox.Show("The other copy did not close. Quit it from its icon in the system tray, then try again.", "DJI Mic Button");
             return false;
         }
     }
 
-    internal sealed class MainForm : Form
+    internal sealed class MainForm : SettingsWindow
     {
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunName = "DjiMicButton";
@@ -58,11 +59,15 @@ namespace DjiMicButton
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DjiMicButton", "shortcut.txt");
 
         private static readonly string NoSpokenEnterPath = Path.Combine(Path.GetDirectoryName(SettingsPath), "no-spoken-enter.txt");
+        private static readonly string HighlightPath = Path.Combine(Path.GetDirectoryName(SettingsPath), "highlight.txt");
 
         private readonly VolumeGate gate = new VolumeGate();
         private readonly TapDetector tap = new TapDetector();
         private readonly Flow flow = new Flow();
-        private readonly MenuOverlay overlay = new MenuOverlay();
+        private readonly PillWindow pill;
+        private bool pillLogged;
+        private long pillUntil;
+        private readonly TrayPanel panel = new TrayPanel();
         private readonly MicWatch micWatch = new MicWatch();
         private readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 50 };
         private long lastPoll;
@@ -75,123 +80,87 @@ namespace DjiMicButton
         private Step waiting = Step.None;  // a counted action held until voice typing lets go of the text
         private IntPtr sentWindow;         // set while checking what Enter did
         private string sentText;
+        private int lastLook;              // the read that must finish before acting, or 0
         private long checkAt = -1, resendAt = -1;
         private int retries;
-        private readonly CheckBox sayEnter = new CheckBox { Text = "Say \"press enter\" to send", AutoSize = true };
         private readonly Stopwatch clock = Stopwatch.StartNew();
         private readonly System.Windows.Forms.Timer replay = new System.Windows.Forms.Timer { Interval = 15 };
         private readonly Native.HookProc hookProc; // kept in a field so it is not garbage collected
         private IntPtr hook;
-        private bool connected, paused, quitting, startHidden;
+        private bool quitting, startHidden, taskbarDark;
 
-        private Chord chord = Chord.Default;
-        private bool capturing;
         private readonly List<int> captured = new List<int>();
         private readonly HashSet<int> captureHeld = new HashSet<int>();
 
-        private readonly Label status = new Label { AutoSize = true };
-        private readonly Label shortcut = new Label { AutoSize = true };
-        private readonly Button change = new Button { Text = "Change...", AutoSize = true };
-        private readonly Button reset = new Button { Text = "Use Win + H", AutoSize = true };
-        private readonly CheckBox autostart = new CheckBox { Text = "Start with Windows", AutoSize = true };
-        private readonly CheckBox pause = new CheckBox { Text = "Pause", AutoSize = true };
-        private readonly ListBox log = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false };
         private readonly NotifyIcon tray = new NotifyIcon();
-        private readonly MenuItem pauseItem;
-        private readonly Icon onIcon = Dot(Color.DarkOrange), offIcon = Dot(Color.Gray);
+        private Icon onIcon, offIcon;
 
         public MainForm(bool hidden)
         {
             startHidden = hidden;
             hookProc = OnHook;
-            Text = "DJI Mic Button 0.5";
-            Icon = onIcon;
-            Font = SystemFonts.MessageBoxFont;
-            AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(500, 380);
-            MinimumSize = new Size(480, 320);
-            StartPosition = FormStartPosition.CenterScreen;
-
-            status.Font = new Font(Font, FontStyle.Bold);
-            var keys = Row(new Label { Text = "Talk shortcut:", AutoSize = true }, shortcut, change, reset);
-            var options = Row(autostart, pause, sayEnter);
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(12) };
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.Controls.Add(status);
-            layout.Controls.Add(keys);
-            layout.Controls.Add(options);
-            var quit = new Button { Text = "Quit app", AutoSize = true };
-            quit.Click += delegate { quitting = true; Close(); };
-            var copy = new Button { Text = "Copy activity", AutoSize = true };
-            copy.Click += delegate
-            {
-                var lines = new string[log.Items.Count];
-                log.Items.CopyTo(lines, 0);
-                try { Clipboard.SetText(Text + Environment.NewLine + string.Join(Environment.NewLine, lines)); copy.Text = "Copied"; }
-                catch (Exception) { copy.Text = "Try again"; }
-            };
-            layout.Controls.Add(Row(new Label { Text = "Activity:", AutoSize = true }, copy, quit));
-            layout.Controls.Add(log);
-            Controls.Add(layout);
-
+            pill = new PillWindow(delegate { return clock.ElapsedMilliseconds; });
             string problem = LoadShortcut();
-            ShowShortcut();
-            autostart.Checked = AutostartEnabled();
-            autostart.CheckedChanged += delegate { SetAutostart(autostart.Checked); };
-            sayEnter.Checked = !File.Exists(NoSpokenEnterPath);
-            sayEnter.CheckedChanged += delegate { SaveSayEnter(); };
-            pause.CheckedChanged += delegate { SetPaused(pause.Checked); };
-            change.Click += delegate { if (capturing) EndCapture(false); else BeginCapture(); };
-            reset.Click += delegate { EndCapture(false); SaveShortcut(Chord.Default); };
-            Deactivate += delegate { EndCapture(false); };
+            LoadHighlight();
+            autostart = AutostartEnabled();
+            sayEnter = !File.Exists(NoSpokenEnterPath);
+            ReadTheme();
+            Go(DevicePage);
+            Deactivate += delegate { EndCapture(false); if (Practice != null) Practice.Press(false); };
             tick.Tick += delegate { OnTick(); };
             replay.Tick += delegate { FlushVolume(false); };
 
-            pauseItem = new MenuItem("Pause", delegate { pause.Checked = !pause.Checked; });
-            tray.ContextMenu = new ContextMenu(new[]
-            {
-                new MenuItem("Open", delegate { Open(); }),
-                pauseItem,
-                new MenuItem("-"),
-                new MenuItem("Quit", delegate { quitting = true; Close(); })
-            });
-            tray.DoubleClick += delegate { Open(); };
+            panel.Listen += delegate { OnListen(paused); FillPanel(); };
+            panel.Settings += Open;
+            panel.Quit += OnQuit;
+            tray.MouseUp += delegate { FillPanel(); panel.ShowAt(Cursor.Position); };
             tray.Visible = true;
 
+            SystemEvents.UserPreferenceChanged += OnPreference;
             SystemEvents.PowerModeChanged += OnPower;
             if (problem != null) Log(problem);
             var force = Handle; // creates the window so input arrives even when starting in the tray
         }
 
-        private static FlowLayoutPanel Row(params Control[] items)
+        // ---- look ----
+
+        private void ReadTheme()
         {
-            var row = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 6, 0, 0), WrapContents = true };
-            foreach (var item in items)
-            {
-                item.Anchor = AnchorStyles.Left;
-                row.Controls.Add(item);
-            }
-            return row;
+            Theme.Dark = Theme.WindowsIsDark("AppsUseLightTheme");
+            taskbarDark = Theme.WindowsIsDark("SystemUsesLightTheme");
+            var old = new[] { onIcon, offIcon };
+            onIcon = TrayIcon(255);
+            offIcon = TrayIcon(110);
+            tray.Icon = connected && !paused ? onIcon : offIcon;
+            foreach (var icon in old) if (icon != null) icon.Dispose();
         }
 
-        private static Icon Dot(Color color)
+        private Icon TrayIcon(int alpha)
         {
             using (var bitmap = new Bitmap(32, 32))
             {
                 using (var g = Graphics.FromImage(bitmap))
-                using (var brush = new SolidBrush(color))
-                {
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    g.FillEllipse(brush, 4, 4, 24, 24);
-                }
+                    Draw.Icon(g, Glyph.Mic, 16, 16, 30, Color.FromArgb(alpha, taskbarDark ? Color.White : Color.Black));
                 IntPtr handle = bitmap.GetHicon();
                 try { return (Icon)Icon.FromHandle(handle).Clone(); }
                 finally { Native.DestroyIcon(handle); }
             }
+        }
+
+        private void OnPreference(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (!IsHandleCreated || (Theme.Dark == Theme.WindowsIsDark("AppsUseLightTheme") && taskbarDark == Theme.WindowsIsDark("SystemUsesLightTheme"))) return;
+            BeginInvoke((MethodInvoker)delegate { ReadTheme(); Go(Page); });
+        }
+
+        protected override void OnThemed() { if (IsHandleCreated) Native.MatchTitleBar(Handle, Theme.Dark, Theme.Back); }
+
+        private string Status { get { return paused ? "Paused" : connected ? "Listening" : "Waiting for the receiver"; } }
+
+        private void FillPanel()
+        {
+            panel.Fill(chord, Status, paused);
+            Native.RoundCorners(panel.Handle);
         }
 
         protected override void SetVisibleCore(bool value)
@@ -214,7 +183,7 @@ namespace DjiMicButton
                 e.Cancel = true;
                 EndCapture(false);
                 Hide();
-                tray.ShowBalloonTip(3000, "DJI Mic Button", "Still running, so the mic button keeps working. To stop it, open the window and click Quit app.", ToolTipIcon.None);
+                tray.ShowBalloonTip(3000, "DJI Mic Button", "The mic button still works. To stop it, click the mic icon here and then the power button.", ToolTipIcon.None);
                 return;
             }
             base.OnFormClosing(e);
@@ -225,13 +194,15 @@ namespace DjiMicButton
             if (disposing)
             {
                 SystemEvents.PowerModeChanged -= OnPower;
+                SystemEvents.UserPreferenceChanged -= OnPreference;
                 FlushVolume(true);
                 RemoveHook();
                 tray.Visible = false;
                 tray.Dispose();
                 replay.Dispose();
                 tick.Dispose();
-                overlay.Dispose();
+                pill.Dispose();
+                panel.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -249,6 +220,7 @@ namespace DjiMicButton
             if (!Native.RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE))))
                 Log("Windows refused raw input (error " + Marshal.GetLastWin32Error() + "). The button will not work.");
             RefreshDevices(true);
+            OnThemed();
         }
 
         protected override void WndProc(ref Message m)
@@ -286,9 +258,9 @@ namespace DjiMicButton
         {
             if ((connected && !paused) || capturing) InstallHook();
             else { FlushVolume(true); RemoveHook(); }
-            status.Text = paused ? "Paused" : connected ? "Listening for the mic button" : "Waiting for the DJI receiver";
-            tray.Text = "DJI Mic Button: " + status.Text;
+            tray.Text = "DJI Mic Button: " + Status;
             tray.Icon = connected && !paused ? onIcon : offIcon;
+            Sync();
         }
 
         private void OnRawInput(IntPtr handle)
@@ -307,8 +279,16 @@ namespace DjiMicButton
                 if (!pressed && !tap.IsDown) continue;
                 long now = clock.ElapsedMilliseconds;
                 gate.DjiReport(pressed, now);
-                if (tap.Report(pressed, now)) Fire(tap.DownAt, now);
+                Pressed(pressed, now);
             }
+        }
+
+        private void Pressed(bool pressed, long now)
+        {
+            bool tapped = tap.Report(pressed, now);
+            // Practice only while its page is in front; otherwise the button does its normal work.
+            if (Practice != null && Visible && ActiveForm == this && !Busy) Practice.Press(pressed);
+            else if (tapped) Fire(tap.DownAt, now);
         }
 
         private void Fire(long downAt, long now)
@@ -337,6 +317,7 @@ namespace DjiMicButton
         {
             Send(chord, why);
             settle.Stopped(now);
+            lastLook = 0;
             textWatch.Begin(); // forget what was read before dictation stopped
         }
 
@@ -350,6 +331,18 @@ namespace DjiMicButton
             micWatch.Poll();
         }
 
+        // Reads are up to a quarter of a second old, so look once more before acting: words may just have landed.
+        private bool Settled(long now)
+        {
+            if (!settle.Ready(now, micWatch.Recording)) { lastLook = 0; return false; }
+            if (settle.GaveUp(now)) { lastLook = 0; return true; }
+            if (lastLook == 0) lastLook = textWatch.Next;
+            if (!textWatch.Finished(lastLook)) { textWatch.Read(); return false; }
+            lastLook = 0;
+            settle.See(textWatch.Latest, now);
+            return settle.Ready(now, micWatch.Recording);
+        }
+
         private void WatchWaiting(long now)
         {
             if (flow.Talking || (waiting == Step.None && flow.Count == 0)) return;
@@ -357,7 +350,7 @@ namespace DjiMicButton
             settle.See(textWatch.Latest, now);
             if (waiting == Step.None) return;
             bool late = settle.GaveUp(now);
-            if (!settle.Ready(now, micWatch.Recording)) return;
+            if (!Settled(now)) return;
             // Not to the voice typing bar while it closes, and not combined with a key being held.
             if (!late && (Native.IsPassing(Native.GetForegroundWindow()) || Native.ModifierHeld())) return;
             var step = waiting;
@@ -414,7 +407,7 @@ namespace DjiMicButton
             resendAt = now + 900;
         }
 
-        private bool Busy { get { return flow.Talking || flow.Count > 0 || enterAt >= 0 || waiting != Step.None || checkAt >= 0 || resendAt >= 0; } }
+        private bool Busy { get { return flow.Talking || flow.Count > 0 || enterAt >= 0 || waiting != Step.None || checkAt >= 0 || resendAt >= 0 || pill.State.Visible; } }
 
         private void Send(Chord keys, string what)
         {
@@ -425,11 +418,25 @@ namespace DjiMicButton
 
         // ---- on-screen press counter ----
 
-        private void ShowCount()
+        private void ShowCount(long now)
         {
-            if (flow.Count == 0) { if (overlay.Visible) overlay.Hide(); return; }
-            if (!overlay.Visible) overlay.Place(Native.GetForegroundWindow());
-            overlay.Light(flow.Count - 1);
+            if (flow.Count > 0)
+            {
+                bool changed = flow.Count != pill.State.Count || pill.State.Chosen;
+                pill.State.Set(flow.Count, now);
+                if (changed) pill.Present(Native.GetForegroundWindow());
+                pillUntil = now + 350;
+                if (pillLogged) return;
+                pillLogged = true;
+                Log("Selector " + (pill.Drawn ? "shown" : "could not be drawn") + " at " + pill.Left + ", " + pill.Top + ".");
+            }
+            else if (!pill.State.Visible) return;
+            else if (waiting != Step.None || now < pillUntil)
+            {
+                pill.State.Choose(); // stays lit until the action has been carried out
+                if (waiting != Step.None) pillUntil = now + 350;
+            }
+            else pill.Dismiss();
         }
 
         private void OnTick()
@@ -440,7 +447,7 @@ namespace DjiMicButton
             if (!tap.IsDown) Do(flow.Resolve(now), now);
             WatchWaiting(now);
             WatchSent(now);
-            ShowCount();
+            ShowCount(now);
             if (flow.Talking && now - lastPoll >= 500)
             {
                 lastPoll = now;
@@ -466,7 +473,7 @@ namespace DjiMicButton
         private void WatchText(long now)
         {
             if (enterAt >= 0) { FinishSpokenEnter(now); return; }
-            if (!flow.Talking || !sayEnter.Checked) return;
+            if (!flow.Talking || !sayEnter) return;
             var front = Native.GetForegroundWindow();
             if (talkWindow == IntPtr.Zero && !Native.IsPassing(front)) talkWindow = front;
             string text = textWatch.Latest;
@@ -488,7 +495,7 @@ namespace DjiMicButton
         {
             Read(now);
             settle.See(textWatch.Latest, now);
-            if (!settle.Ready(now, micWatch.Recording)) return;
+            if (!Settled(now)) return;
             string text = settle.Text;
             enterAt = -1;
             int length = SpokenEnter.Length(text);
@@ -504,11 +511,12 @@ namespace DjiMicButton
 
         private void ResetFlow()
         {
+            lastLook = 0;
             enterAt = -1;
             waiting = Step.None;
             StopChecking();
             flow.Reset();
-            overlay.Hide();
+            pill.Dismiss();
             tick.Stop();
         }
 
@@ -570,8 +578,6 @@ namespace DjiMicButton
             captureHeld.Clear();
             ResetFlow();
             capturing = true;
-            change.Text = "Cancel";
-            shortcut.Text = "press keys...";
             UpdateState();
         }
 
@@ -592,15 +598,15 @@ namespace DjiMicButton
         {
             if (!capturing) return;
             capturing = false;
-            change.Text = "Change...";
             bool escape = captured.Count == 1 && captured[0] == 0x1B;
             var picked = keep && !escape && captured.Count > 0 && captured.Count <= 6 ? new Chord(captured) : null;
             if (picked != null) SaveShortcut(picked);
-            ShowShortcut();
             UpdateState();
         }
 
-        private void ShowShortcut() { shortcut.Text = chord.ToString(); }
+        protected override void OnRecord() { if (capturing) EndCapture(false); else BeginCapture(); }
+        protected override void OnResetKeys() { EndCapture(false); SaveShortcut(Chord.Default); }
+        protected override void OnLeavePage() { EndCapture(false); }
 
         private string LoadShortcut()
         {
@@ -618,7 +624,7 @@ namespace DjiMicButton
         private void SaveShortcut(Chord value)
         {
             chord = value;
-            ShowShortcut();
+            Sync();
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
@@ -628,12 +634,12 @@ namespace DjiMicButton
             catch (Exception e) { Log("Shortcut changed for now, but could not be saved: " + e.Message); }
         }
 
-        private void SaveSayEnter()
+        protected override void OnSayEnter(bool on)
         {
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(NoSpokenEnterPath));
-                if (sayEnter.Checked) File.Delete(NoSpokenEnterPath);
+                if (on) File.Delete(NoSpokenEnterPath);
                 else File.WriteAllText(NoSpokenEnterPath, "");
             }
             catch (Exception e) { Log("Could not save that choice: " + e.Message); }
@@ -641,10 +647,37 @@ namespace DjiMicButton
 
         // ---- options ----
 
-        private void SetPaused(bool value)
+        private static void LoadHighlight()
         {
-            paused = value;
-            pauseItem.Checked = value;
+            try
+            {
+                int index = Array.IndexOf(Theme.TintNames, File.ReadAllText(HighlightPath).Trim());
+                if (index >= 0) Theme.Tint = Theme.Tints[index];
+            }
+            catch (Exception) { } // not chosen yet
+        }
+
+        protected override void OnTint(int index)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(HighlightPath));
+                File.WriteAllText(HighlightPath, Theme.TintNames[index]);
+            }
+            catch (Exception e) { Log("Could not save that choice: " + e.Message); }
+        }
+
+        protected override void OnQuit() { quitting = true; Close(); }
+
+        protected override void OnOpenLink(string address)
+        {
+            try { using (Process.Start(address)) { } }
+            catch (Exception e) { Log("Could not open " + address + ": " + e.Message); }
+        }
+
+        protected override void OnListen(bool on)
+        {
+            paused = !on;
             gate.Reset();
             tap.Reset();
             ResetFlow();
@@ -663,7 +696,7 @@ namespace DjiMicButton
             catch { return false; }
         }
 
-        private void SetAutostart(bool on)
+        protected override void OnAutostart(bool on)
         {
             try
             {
@@ -674,13 +707,6 @@ namespace DjiMicButton
                 }
             }
             catch (Exception e) { Log("Could not change startup: " + e.Message); }
-        }
-
-        private void Log(string text)
-        {
-            log.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + text);
-            while (log.Items.Count > 200) log.Items.RemoveAt(0);
-            log.TopIndex = Math.Max(0, log.Items.Count - 1);
         }
     }
 }

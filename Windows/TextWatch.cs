@@ -13,12 +13,17 @@ namespace DjiMicButton
         private readonly object gate = new object();
         private string latest;
         private bool busy;
-        private int run;
+        private int run, started, finished;
 
         /// Null until something has been read since Begin, or when the box cannot be read.
         public string Latest { get { lock (gate) return latest; } }
 
         public void Begin() { lock (gate) { run++; latest = null; } }
+
+        /// The number of the next read to begin, for Finished.
+        public int Next { get { lock (gate) return started + 1; } }
+
+        public bool Finished(int read) { lock (gate) return finished >= read; }
 
         // Off the main thread: a slow app must not hold up the keyboard.
         public void Read()
@@ -29,6 +34,7 @@ namespace DjiMicButton
                 if (busy) return;
                 busy = true;
                 mine = run;
+                started++;
             }
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -37,6 +43,7 @@ namespace DjiMicButton
                 lock (gate)
                 {
                     busy = false;
+                    finished++;
                     if (mine == run) latest = text;
                 }
             });
