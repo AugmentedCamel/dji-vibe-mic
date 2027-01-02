@@ -30,9 +30,10 @@ namespace DjiMicButton
         /// The lit position, or -1 before, between and after the beats.
         public int IndexAt(long elapsed)
         {
-            for (int i = 0; i < 3; i++)
-                if (elapsed >= StartOf(i) && elapsed < StartOf(i) + Slot) return i;
-            return -1;
+            // No loop on purpose: .NET 8 was seen to optimise one into wrong beats after a while.
+            if (elapsed < First || elapsed >= Duration) return -1;
+            long into = elapsed - First;
+            return into % (Slot + Gap) < Slot ? (int)(into / (Slot + Gap)) : -1;
         }
 
         public TapAction ActionAt(long elapsed) { int i = IndexAt(elapsed); return i < 0 ? TapAction.None : Order[i]; }

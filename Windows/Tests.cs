@@ -144,6 +144,41 @@ static class Tests
         g.SetPracticing(true, 110000); int pulses = 0; g.Pulse = delegate { pulses++; };
         g.Preview(112000); run(112000, 113200); g.Preview(113200); run(113200, 117000); Is(take() == "Send?" && pulses == 0, "preview works but is not the real button");
 
+        foreach (Pace pace in Enum.GetValues(typeof(Pace)))
+        {
+            var beats = new BeatTiming(pace, null);
+            bool same = true;
+            for (int e = -5; e < 3000; e++)
+            {
+                int want = -1;
+                for (int i = 0; i < 3; i++) if (e >= beats.StartOf(i) && e < beats.StartOf(i) + beats.Slot) want = i;
+                same &= beats.IndexAt(e) == want;
+            }
+            Is(same, "beats at " + pace);
+        }
+
+        // As in the macOS tests: a press made before or at the moment Practice opens never counts.
+        foreach (int offset in new[] { -2, -1, 0, 1 })
+        {
+            g = new Interaction(); pulses = 0; g.Pulse = delegate { pulses++; };
+            g.SetPracticing(true, 7000); g.Edge(true, 7000 + offset, 7001); g.Edge(false, 7001 + offset, 7002);
+            Is(pulses == (offset > 0 ? 1 : 0) && g.Pending == (offset > 0), "entering Practice, press at " + offset);
+        }
+        // A press or only its release that arrives after leaving Practice does nothing, and the next press still works.
+        foreach (bool queued in new[] { false, true })
+        {
+            int began = 0; got.Clear();
+            g = new Interaction(); g.Began = delegate { began++; }; g.Result = delegate(TapAction x, object d, bool p) { got.Add(x.ToString()); };
+            g.SetPracticing(true, 5000);
+            if (!queued) g.Edge(true, 5999, 5999);
+            g.SetPracticing(false, 6000);
+            if (queued) g.Edge(true, 5999, 6100);
+            g.Edge(false, 6001, 6100);
+            Is(began == 0 && !g.Pending && got.Count == 0, "late " + (queued ? "press" : "release") + " after leaving Practice");
+            g.Edge(true, 6991, 6991); g.Edge(false, 6992, 6992);
+            Is(began == 1 && g.Pending, "and the next press works");
+        }
+
         bool ambiguous;
         var s = new Shutter();
         Is(s.Report(1, new ushort[] { 0xE9 }, out ambiguous) == true && s.Report(2, new ushort[0], out ambiguous) == null && ambiguous && s.IsDown, "another receiver cannot finish the press");

@@ -23,7 +23,13 @@ namespace DjiMicButton
             SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new PracticeWindow());
+            try { Application.Run(new PracticeWindow()); }
+            catch (Exception e)
+            {
+                // On top, because there may be no window to find it by.
+                MessageBox.Show("Mic Mini Practice could not start. Press Ctrl+C to copy this message.\n\n" + e, "Mic Mini Practice",
+                    MessageBoxButtons.OK, MessageBoxIcon.None, MessageBoxDefaultButton.Button1, (MessageBoxOptions)0x50000); // TOPMOST, SETFOREGROUND
+            }
         }
     }
 
